@@ -1,0 +1,222 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=25mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,graphicx,booktabs,tabularx,amsmath,xcolor,listings,hyperref}
+\definecolor{ink}{HTML}{17354A}
+\definecolor{accent}{HTML}{387529}
+\hypersetup{colorlinks=true,linkcolor=ink,urlcolor=accent}
+\lstset{basicstyle=\ttfamily\small,breaklines=true,columns=fullflexible,frame=single,rulecolor=\color{gray!30},backgroundcolor=\color{gray!5},showstringspaces=false}
+\title{\textcolor{ink}{From Neural Locomotion to Physical Object Manipulation}\\[5pt]\large MicroDuck Christmas Experiments on NVIDIA DGX Spark GB10}
+\author{Luis Alberto Mu\~noz Ubando\\Tecnol\'ogico de Monterrey}
+\date{December 12, 2026 -- Technical reproduction report}
+\begin{document}
+\maketitle
+\begin{abstract}
+We document a remote robotics workflow progressing from a scripted neural locomotion demonstration to contact-based interaction with a Christmas present. The experiments reuse Pollen Robotics' VelStand policy, MJLab, MuJoCo Warp and the BAM M6 actuator model on an ARM64 NVIDIA DGX Spark. Three supplied recordings establish a baseline, a stalled pushing attempt and a revised trial showing approach and contact, with pushing reported by the experimenter. No new policy training was performed. The report separates the original OpenUSD/Isaac Sim investigation from the successful MuJoCo video pipeline and provides a reproduction recipe, including the failed configuration. Quantitative contact forces and world-frame displacement remain to be verified from simulation logs.
+\end{abstract}
+\tableofcontents
+\newpage
+\section{Scope and experimental lineage}
+The initial goal was a holiday demonstration combining intelligent agents with a virtual factory. A Jupyter notebook generated six gifts, stations, a conveyor, a camera and an animated OpenUSD scene. Nemotron through Ollama supported high-level mission and critique roles; deterministic Python routines implemented manufacturing, inspection and logistics. This was not yet physical robot manipulation. The subsequent goal was to replace programmed gift motion with contact from a bipedal MicroDuck. The first Isaac Sim integration exposed missing actuator gains and a falling robot. Rather than continue tuning arbitrary gains, we established a reference using the original MicroDuck simulation stack. The three recordings in this report are MuJoCo outputs, not Omniverse renders. Neither Cosmos nor Isaac Lab nor a language agent executed the locomotion policy in these recordings.
+
+\section{System architecture and division of work}
+\begin{center}
+\begin{tabularx}{\linewidth}{p{30mm}X}
+\toprule Component & Responsibility \\\midrule
+Mac & SSH terminal, Tailscale network, browser for Jupyter, WebRTC client for the earlier Isaac Sim work, SCP and video playback.\\
+DGX Spark & ARM64 Linux host, Python environments, CUDA, Warp physics, neural inference, offscreen rendering and storage.\\
+Jupyter & Initial scene and agent construction, optional experiment orchestration and subsequent numerical analysis. Not required by the final CLI renderers.\\
+MJLab & Environment construction, observations, actions, resets, actuator configuration and commands.\\
+MuJoCo Warp & GPU physics, contact and integration.\\
+BAM M6 & Motor voltage, torque, friction, command latency and gear-specific behavior.\\
+ONNX & Portable pretrained policy; the official benchmark evaluates its supported graph operations in PyTorch.\\
+EGL / mediapy & Offscreen graphics and MP4 encoding.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+\begin{center}
+\fbox{Mac: SSH / SCP / browser}\\ $\updownarrow$\\
+\fbox{Spark: MJLab + policy + BAM + MuJoCo Warp}\\ $\downarrow$\\
+\fbox{EGL frames $\rightarrow$ mediapy $\rightarrow$ MP4}
+\end{center}
+OpenUSD describes scene assets; Omniverse provides a broader 3D platform; Isaac Sim is a robotics simulator using PhysX; Isaac Lab is a robot-learning framework. MuJoCo is a different simulator. A policy that works in MuJoCo does not automatically transfer to PhysX: joint axes, reference poses, inertias, contact models, motor laws and delays must match.
+\section{Reproduction prerequisites}
+The observed environment used Python 3.12, MJLab 1.3.0, Warp 1.12.0, CUDA toolkit 12.9 with driver reporting CUDA 13.0, and GB10 (SM 12.1). The repository configuration pins Torch 2.9.1 and selects the cu129 index on Linux ARM64. The recorded source revision is \texttt{5cb94acc14fdaeca0e0e2b20e076b18761db0aaf}. The BAM dependency is \texttt{better-actuator-models}, imported as \texttt{bam}, from Rhoban's \texttt{xl330m288t-mg-rl} branch. Use the lockfile, not an unconstrained pip install. The exact downloaded policy hash was not recorded; the observed manifest redirect revision was \texttt{236d1835b03ac7b45d962efbf2fe3a6940206112}.
+\subsection{Mac terminal: connect to the compute host}
+Install and authenticate Tailscale on both machines if needed. Substitute your own host and account; private addresses are deliberately not published.
+\begin{lstlisting}[language=bash]
+export SPARK_HOST=your-spark-tailscale-name
+export SPARK_USER=your-linux-user
+ping -c 3 "$SPARK_HOST"
+ssh "$SPARK_USER@$SPARK_HOST"
+\end{lstlisting}
+The original LAN address did not respond from the Mac, whereas the Tailscale address responded with approximately 28 ms mean RTT. All subsequent Linux commands run inside SSH unless explicitly labeled Mac.
+\subsection{Spark terminal: obtain and pin dependencies}
+\begin{lstlisting}[language=bash]
+uname -m
+nvidia-smi
+free -h
+mkdir -p ~/robotics ~/Descargas/santa_factory_output/results
+cd ~/robotics
+git clone https://github.com/pollen-robotics/microduck_rl.git
+cd microduck_rl
+git checkout 5cb94acc14fdaeca0e0e2b20e076b18761db0aaf
+uv --version
+uv sync --frozen
+uv run --frozen python -c 'import torch,mujoco,bam,onnxruntime; print(torch.__version__,torch.version.cuda,torch.cuda.is_available(),mujoco.__version__,bam.__file__)'
+uv run --frozen python -c 'from bam.model import load_model; print(load_model(motor_name="xl330",model="m6"))'
+\end{lstlisting}
+If uv is absent, install using its official instructions (\url{https://docs.astral.sh/uv/getting-started/installation/}). Do not overwrite an existing checkout with local changes. The original system had a separate \texttt{santa-ai} virtual environment; deactivate it before using uv. A warning that uv ignores a different active environment is expected. Ubuntu's externally managed Python error is resolved with virtual environments, not by breaking system packages.
+\subsection{Spark terminal: download the policy}
+\begin{lstlisting}[language=bash]
+mkdir -p ~/robotics/microduck_policies
+cd ~/robotics/microduck_policies
+BASE=https://huggingface.co/pollen-robotics/microduck-policies/resolve/236d1835b03ac7b45d962efbf2fe3a6940206112
+wget -O manifest.json "$BASE/manifest.json"
+wget -O velstand.onnx "$BASE/velstand.onnx"
+wget -O alpha_walking.onnx "$BASE/alpha_walking.onnx"
+sha256sum *.onnx manifest.json
+cd ~/robotics/microduck_rl
+uv run --frozen python - <<'PY'
+import onnxruntime as ort
+from pathlib import Path
+p=Path.home()/"robotics/microduck_policies/velstand.onnx"
+s=ort.InferenceSession(str(p),providers=["CPUExecutionProvider"])
+print([(x.name,x.shape) for x in s.get_inputs()])
+print([(x.name,x.shape) for x in s.get_outputs()])
+print(s.get_modelmeta().custom_metadata_map)
+PY
+\end{lstlisting}
+The pinned URL is a reproduction recommendation based on the observed manifest revision; verify that the files resolve and compare hashes with the original local files. Do not substitute test-fixture ONNX files from the robot-control repository.
+\section{Neural and physical control}
+The legacy actor consumes 61 observations and returns 14 actions. The current environment exposes 65 actor observations and 15 actuated joints, including the mouth. The upstream OnnxMLP wrapper selects legacy observation indices and expands legacy actions with a zero mouth action if needed. Inspect the actual VelStand graph before claiming its dimensions; the earlier measured 61-to-14 graph was alpha walking. The actor observation order is angular velocity (3), projected gravity (3), relative joint positions (15), velocities (15), previous actions (15), twist (3), head (4), body (6), mouth (1). The legacy layout removes the four mouth-related values. The critic has 80 inputs in the observed environment but is not needed for actor inference.
+\[
+ a_t=\pi_\theta(o_t),\qquad q_{\rm target}=q_0+s a_t,\quad s=1.
+\]
+The firmware gain of 200 is not a PhysX PD gain. BAM implements the voltage-controlled motor model and friction. Training voltage spans 6.5--8.2 V, with effective minimum 6 V and load-dependent sag coefficient 0--0.2 V/Nm. Five joints use metal-gear XL330-M288-T; ten use the plastic-gear model in the current environment. The log reports a force limit of 1.15 Nm, not a measured contact torque. The backlash variant includes encoder-through-backlash feedback. The physics step is 5 ms and the policy step 20 ms: four physical updates per action. A random delay of 3--6 physics steps corresponds to 15--30 ms. The original source warns that removing this delay can suppress walking. The reference environment disables random pushes and prone initialization and uses the final domain-randomization curriculum stage. Seed zero is used, but cross-platform bitwise reproducibility is not guaranteed.
+\section{V1: original locomotion demonstration}
+\begin{lstlisting}[language=bash]
+cd ~/robotics/microduck_rl
+mkdir -p ~/Descargas/santa_factory_output/results
+MUJOCO_GL=egl uv run --frozen scripts/render_policy.py \
+  velstand ~/robotics/microduck_policies/velstand.onnx \
+  ~/Descargas/santa_factory_output/results/MicroDuck_Christmas.mp4 \
+  --device cuda:0
+\end{lstlisting}
+The original run used a copy named render\_christmas.py with the same unmodified behavior. The official renderer constructs a one-environment flat-ground benchmark, resets it, aims the camera relative to the randomized initial heading and updates the command buffers before refreshing observations and stepping the policy. The camera tracks the trunk; it is not a fixed world camera. Frames are collected at each 20 ms control step and encoded at 50 FPS.
+\begin{center}\begin{tabular}{rrrrl}\toprule Seconds & $v_x$ & $v_y$ & $\omega_z$ & Behavior\\\midrule
+2&0&0&0&Stand\\4&0.15&0&0&Forward command\\3&0&0&0.8&Turn\\3&0&0&-0.8&Reverse turn\\3&-0.1&0&0&Backward command\\4&0&0&0&Head sweep\\2&0&0&0&Stand\\\bottomrule\end{tabular}\end{center}
+The recorded MP4 contains 1050 frames, 21 seconds, 960 by 720 pixels. Sampled frames show upright posture and orientation change; the forward command is not proof of measured translation. The first pushing attempt likewise remained nearly stationary. This motivated a revised velocity command rather than retraining.
+\begin{figure}[htbp]\centering\IfFileExists{MicroDuck_Christmas.jpg}{\includegraphics[width=.92\linewidth]{MicroDuck_Christmas.jpg}}{\fbox{V1 contact sheet available in the report bundle}}\caption{Actual frames from the original video at 0, 2, 4, 6, 9 and 14 seconds.}\end{figure}
+\clearpage
+\section{V2: contact-based gift manipulation}
+The gift must be a separate free rigid-body entity, not an extra joint of the robot. The initial design uses a 7 cm cube, 30 g mass, red surface, gold ribbons with no collision and nominal sliding friction 0.3. MuJoCo combines contact properties according to geom priority and contact rules, so 0.3 is not necessarily the effective ground friction. A simple illustrative force estimate is $F=\mu mg=0.0883$ N, not a measured force. The box is placed ahead of the robot using the initial yaw $\psi$:
+\[p_g=(x_r+d\cos\psi,y_r+d\sin\psi,z_{floor}+0.035).\]
+The gift receives no motion commands after initialization. Its movement is determined by physics. The initial trial used $d=0.25$ m and forward commands 0.10 and 0.15 m/s. The revised trial used $d=0.40$ m and 0.20 and 0.25 m/s. Both use 2 s stand, 3 s approach, 8 s forward and 2 s stop. Because distance and speed changed together, their individual causal contributions are not isolated.
+\subsection{Implementation and API correction}
+The initial renderer attempted Isaac-Lab-style root pose methods, which MJLab did not expose. The local introspection confirmed the correct methods \texttt{write\_root\_link\_pose\_to\_sim} and \texttt{write\_root\_link\_velocity\_to\_sim}. The complete cleaned reconstruction is supplied as \texttt{render\_gift.py} in the bundle; it preserves the original environment builder by temporarily intercepting its constructor, adds an independent entity before compilation, then restores the constructor. It is a reconstruction of the successful procedure, not a byte-for-byte copy of the local script.
+\begin{lstlisting}[language=bash]
+# Copy the supplied script into the upstream scripts directory.
+cp /path/to/report/render_gift.py ~/robotics/microduck_rl/scripts/
+cd ~/robotics/microduck_rl
+MUJOCO_GL=egl uv run --frozen scripts/render_gift.py \
+  ~/robotics/microduck_policies/velstand.onnx \
+  ~/Descargas/santa_factory_output/results/MicroDuck_PushingGift.mp4 \
+  --device cuda:0 --trial initial
+MUJOCO_GL=egl uv run --frozen scripts/render_gift.py \
+  ~/robotics/microduck_policies/velstand.onnx \
+  ~/Descargas/santa_factory_output/results/MicroDuck_PushingGift_V2.mp4 \
+  --device cuda:0 --trial revised
+\end{lstlisting}
+\begin{figure}[htbp]\centering\IfFileExists{MicroDuck_PushingGift.jpg}{\includegraphics[width=.9\linewidth]{MicroDuck_PushingGift.jpg}}{\fbox{Initial gift contact sheet in bundle}}\caption{Initial gift trial: no appreciable approach in sampled frames.}\end{figure}
+\begin{figure}[htbp]\centering\IfFileExists{MicroDuck_PushingGift_V2.jpg}{\includegraphics[width=.9\linewidth]{MicroDuck_PushingGift_V2.jpg}}{\fbox{Revised gift contact sheet in bundle}}\caption{Revised trial: separation decreases by 4 s, apparent contact near 6 s, subsequent close interaction. The experimenter confirmed pushing. Camera tracking prevents direct metric displacement estimation from these images.}\end{figure}
+\clearpage
+\section{Mac: retrieve and inspect results}
+Open a separate local Mac terminal, not the SSH shell. Set the host and user variables again if needed.
+\begin{lstlisting}[language=bash]
+export SPARK_HOST=your-spark-tailscale-name
+export SPARK_USER=your-linux-user
+for f in MicroDuck_Christmas.mp4 MicroDuck_PushingGift.mp4 MicroDuck_PushingGift_V2.mp4; do
+  scp "$SPARK_USER@$SPARK_HOST:Descargas/santa_factory_output/results/$f" ~/Downloads/
+done
+open ~/Downloads/MicroDuck_PushingGift_V2.mp4
+\end{lstlisting}
+\section{Jupyter: orchestration and analysis}
+Jupyter runs on Spark; the Mac browser is only a client. To keep the kernel independent of the simulation environment, create a small virtual environment and invoke uv as a subprocess. Do not install MJLab into the system interpreter or mix its dependencies with Isaac Sim's embedded Python.
+\begin{lstlisting}[language=bash]
+# Spark terminal
+python3 -m venv ~/venvs/santa-ai
+source ~/venvs/santa-ai/bin/activate
+python -m pip install jupyterlab numpy matplotlib usd-core
+jupyter lab --no-browser --ip=127.0.0.1 --port=8888
+# Mac terminal (separate window)
+ssh -L 8888:127.0.0.1:8888 "$SPARK_USER@$SPARK_HOST"
+# Open http://localhost:8888 using the server token.
+\end{lstlisting}
+Example notebook cell for launching the revised trial:
+\begin{lstlisting}[language=Python]
+from pathlib import Path
+import os, subprocess
+root = Path.home()/"robotics/microduck_rl"
+out = Path.home()/"Descargas/santa_factory_output/results"
+out.mkdir(parents=True, exist_ok=True)
+video = out/"MicroDuck_PushingGift_V2.mp4"
+subprocess.run(["uv", "run", "--frozen", "scripts/render_gift.py",
+    str(Path.home()/"robotics/microduck_policies/velstand.onnx"),
+    str(video), "--device", "cuda:0", "--trial", "revised"],
+    cwd=root, env={**os.environ,"MUJOCO_GL":"egl"}, check=True)
+\end{lstlisting}
+Example analysis cell (requires the trajectory saved by the renderer):
+\begin{lstlisting}[language=Python]
+import numpy as np
+import matplotlib.pyplot as plt
+p = np.load(str(video)+".trajectory.npy")
+t = np.arange(len(p))/50
+print("Net planar displacement [m]:", np.linalg.norm(p[-1,:2]-p[0,:2]))
+plt.plot(t,np.linalg.norm(p[:,:2]-p[0,:2],axis=1))
+plt.xlabel("Simulation time [s]")
+plt.ylabel("Gift displacement [m]")
+plt.grid(); plt.show()
+\end{lstlisting}
+\section{Earlier Isaac Sim investigation (not required for MP4s)}
+The original notebook used OpenUSD via pxr and generated SantaFactory.usda. A subsequent scene referenced the MicroDuck USD asset and introduced gravity and rigid-body gifts. The Spark hosted Isaac Sim 6.0.0 in Docker; the Mac viewed it via WebRTC. Example restart procedure, with a user-supplied Tailscale IP:
+\begin{lstlisting}[language=bash]
+# Spark terminal
+export STREAM_IP=your-spark-tailscale-ip
+docker run -d --name santa-isaac-sim --gpus all --network=host \
+ -e ACCEPT_EULA=Y -e NVIDIA_DRIVER_CAPABILITIES=all \
+ -v "$HOME/Descargas/santa_factory_output:/workspace/santa:ro" \
+ --entrypoint /bin/bash nvcr.io/nvidia/isaac-sim:6.0.0 \
+ -c "cd /isaac-sim && ./runheadless.sh --/exts/omni.kit.livestream.app/primaryStream/publicIp=$STREAM_IP --/exts/omni.kit.livestream.app/primaryStream/signalPort=49100 --/exts/omni.kit.livestream.app/primaryStream/streamPort=47998"
+docker logs -f santa-isaac-sim
+\end{lstlisting}
+If the container exists, use docker start instead. The Mac client connects to the Spark Tailscale address; open /workspace/santa/SantaFactory\_V3.usda. The original tests verified 14 joint names and PhysX state access, but zero stiffness/damping, initial height and model mismatch prevented reliable locomotion. ONNX Runtime CPU inference of alpha walking took 0.506 ms in one synthetic test; this is not an end-to-end benchmark. The successful videos use MuJoCo, not this container.
+\section{Troubleshooting and verification}
+\begin{tabularx}{\linewidth}{p{42mm}X}\toprule Symptom & Response\\\midrule
+Missing pxr & Install usd-core in the notebook kernel environment; irrelevant to MuJoCo renderer.\\
+Missing bam & Use uv sync --frozen in the upstream project, not pip in santa-ai.\\
+GPU capability warning & Torch reported support through SM 12.0 while GB10 is SM 12.1; the recorded run completed. Do not infer universal compatibility.\\
+EGL cleanup error & The original run reported MP4 creation before destructor warnings. Verify video with ffprobe rather than assuming failure.\\
+Missing root pose method & Use the two root-link methods confirmed by introspection.\\
+Robot stationary & Reproduce initial trial, then revised commands; inspect actual policy dimensions and world-frame motion.\\
+\bottomrule\end{tabularx}
+\begin{lstlisting}[language=bash]
+ffprobe -v error -select_streams v:0 \
+ -show_entries stream=width,height,r_frame_rate,nb_frames,duration \
+ -of default=noprint_wrappers=1 MicroDuck_PushingGift_V2.mp4
+\end{lstlisting}
+\section{Results, limitations and next experiments}
+\begin{tabularx}{\linewidth}{lrrX}\toprule Recording & Seconds & Frames & Evidence\\\midrule
+Baseline &21&1050& Upright and turning; forward displacement unmeasured.\\
+Initial gift &15&750& No appreciable approach.\\
+Revised gift &15&750& Approach and apparent contact; experimenter reports pushing.\\\bottomrule\end{tabularx}
+All three supplied videos were inspected and their stream metadata verified. No trajectory files, contact logs, exact policy hashes or final local script were supplied. Consequently, the report cannot quantify net gift displacement, contact impulse, success rate or energy. A rigorous follow-up should log robot and gift world poses, contact pairs and forces, tilt, commanded and measured velocities, resets and motor torques; run repeated seeds; vary speed and distance independently; and compare against a no-robot control. Define success as positive displacement along the target direction with verified robot--gift contact and no reset. The reconstructed script is syntax-checkable but has not been run on the user's GB10. The original videos are the evidence, not a claim of independent rerun.
+\section{References and provenance}
+\begin{itemize}
+\item Pollen Robotics, MicroDuck RL: \url{https://github.com/pollen-robotics/microduck_rl}. See scripts/render\_policy.py, scripts/velstand\_bench.py, scripts/infer\_policy.py and pyproject.toml.
+\item Rhoban, Better Actuator Models: \url{https://github.com/Rhoban/bam/tree/xl330m288t-mg-rl}.
+\item Policy manifest: \url{https://huggingface.co/pollen-robotics/microduck-policies}.
+\item Project repository: \url{https://github.com/LuisAlbertoMunozUbando/RobotsPlaying}.
+\item Primary experimental records: MicroDuck\_Diagnostics.txt, terminal logs from December 11--12, 2026, and the three supplied MP4 recordings. Source assets and policy weights remain subject to upstream licensing; download from their original sources.
+\end{itemize}
+\end{document}
