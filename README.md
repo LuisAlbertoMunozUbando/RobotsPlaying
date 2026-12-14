@@ -6,6 +6,16 @@ Dr. Luis Alberto Muñoz Ubando · Tecnológico de Monterrey · December 2026
 
 [Technical whitepaper (LaTeX)](docs/MicroDuck_Christmas_Whitepaper.tex) · [Gift renderer](experiments/MicroDuck_V2/render_gift.py)
 
+## New: MicroDuck camera experiments (December 2026)
+
+[![Five-duck visual-experiment gallery](experiments/MicroDuck_CameraStudies/assets/video_gallery.svg)](https://drive.google.com/drive/folders/1vItCwNwQrWJErTHErpY-I3OBZI5-j7l3?usp=sharing)
+
+**[Camera studies: five archived make_camera_video.py versions](experiments/MicroDuck_CameraStudies/README.md)** · **[English technical study](experiments/MicroDuck_CameraStudies/docs/CAMERA_STUDY.md)** · **[Watch original videos on Google Drive](https://drive.google.com/drive/folders/1vItCwNwQrWJErTHErpY-I3OBZI5-j7l3?usp=sharing)**
+
+The new research appendix documents active MJLab camera tracking, 0.21 m versus 0.63 m zoom, overhead visualization, and five distinct robot colors. The illustrations are marked conceptual; the actual video captures are in the linked collection. It does not modify the pretrained VelStand policy.
+
+---
+
 ## Results at a glance
 
 | Experiment | Duration | Outcome |
