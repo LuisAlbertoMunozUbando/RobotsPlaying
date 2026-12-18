@@ -1,0 +1,150 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern,microtype,geometry,xcolor,amsmath,amssymb,booktabs,tabularx,longtable,enumitem,hyperref,tikz,listings}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\geometry{margin=2.2cm}
+\definecolor{navy}{HTML}{142D46}\definecolor{teal}{HTML}{087D89}\definecolor{mist}{HTML}{EDF4F7}
+\hypersetup{colorlinks=true,linkcolor=teal,urlcolor=teal}
+\newcommand{\Repo}{\url{https://github.com/LuisAlbertoMunozUbando/RobotsPlaying}}
+\lstset{basicstyle=\ttfamily\scriptsize,breaklines=true,frame=single,backgroundcolor=\color{mist},showstringspaces=false}
+\setlength{\parindent}{0pt}\setlength{\parskip}{5pt}
+\title{\textcolor{navy}{\Huge Sim2Real: Visual Duckxterous Manipulation}\\\textcolor{teal}{\Large V01 --- RGB-to-Physical Tracking and Contact Perception}}
+\author{Luis Alberto Mu\~noz Ubando\\Tecnol\'ogico de Monterrey}
+\date{December 2026 --- open educational working paper}
+\begin{document}
+\maketitle
+\begin{center}
+\begin{tikzpicture}[>=Stealth]
+\draw[teal,dashed,thick] (0,0) circle (1.5);
+\foreach \a in {90,162,234,306,378}{
+\fill[orange!65] (\a:1.5) circle (.20);
+}
+\fill[red!80] (3,0.7) circle (.34);
+\draw[->,very thick,teal] (2.6,.55) to[out=205,in=0] (1.25,0);
+\node at (0,-2.0) {\small Five MicroDucks, one balloon, a vision-and-physics challenge.};
+\end{tikzpicture}
+\end{center}
+\begin{abstract}
+A playful robot balloon rally provides a concrete entry point to Physical AI: learning camera-based estimates of moving-object position, relative distance and contact. Five simulated MicroDuck robots interact with one balloon; MuJoCo supplies privileged collision geometry as supervised training labels, while the learned inference model sees RGB video only. We document three steps: an initial 600-label video-to-distance CNN; a 60-minute 10 Hz synchronized video/geometry dataset with five robot-specific distances; and V2.7 ablations with regularization, conservative label auditing and causal Kalman filtering. The reported held-out accuracy remains well above a 10\% NMAE challenge threshold. This is deliberately a reproducible, unsolved vision exercise rather than a claim of real-world dexterous manipulation. The following source contains the core mathematical specification, pseudocode, hypotheses and replication guidance. A more extensive PDF/LaTeX companion manuscript accompanies the experiment release bundle.
+\end{abstract}
+\tableofcontents
+\section{Introduction}
+The challenge is to transform pixels into physically meaningful state. The balloon is visually distinctive but its 3D distance to a robot cannot generally be read from a monocular image without geometry, scale, dynamics or multi-view priors. Five independently controlled robots introduce identity switching and partial occlusion. MuJoCo is a teacher for supervision, not an inference-time sensor.
+\textbf{Goal.} Estimate (i) ball location and trajectory; (ii) five balloon-to-robot physical surface separations; (iii) nearest robot and contact likelihood; (iv) uncertainty; eventually use these estimates in a safeguarded sim-to-real closed loop.
+\textbf{Scope boundary.} Existing scripted coordination and VelStand locomotion do not constitute a learned heading controller. Reduced gravity and assisted floor bounce make the simulated object dynamics phenomenological. Real deployment has not been validated.
+\section{Physical targets and label semantics}
+Let $\mathcal B(t)\subset\mathbb R^3$ be the balloon collision geometry, $\mathcal D_i(t)$ the collision geometry of robot $i=1,\ldots,5$, and $I_t$ the RGB video frame. Define unsigned separation
+\[
+d_i(t)=\inf_{x\in\mathcal B(t),y\in\mathcal D_i(t)}\|x-y\|_2,\quad
+d_{\min}(t)=\min_i d_i(t),\quad i^*(t)=\arg\min_i d_i(t).
+\]
+This is distance between collision geometries, not necessarily visual meshes. For some colliders, the adapter uses bounding-sphere approximations; \texttt{geometry\_quality} must qualify such labels. Interpenetration can map to zero separation. \emph{Simulator physical contact}, \emph{zero geometric gap}, and \emph{overlapping image silhouettes} are distinct claims. An invalid contact-record flag must not silently become negative-contact supervision.
+A ball pose $p_b(t)$ can be continuous even at impacts where the velocity $\dot p_b(t)$ changes abruptly. The nearest robot identity can jump without making the physically correct minimum-distance function discontinuous.
+\section{Acquisition and model architecture}
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[>=Stealth,n/.style={draw=teal,fill=mist,rounded corners=2pt,text width=2.7cm,align=center,minimum height=1.2cm,font=\small},node distance=5mm and 8mm]
+\node[n] (s) {MuJoCo Warp\\200 Hz physics};
+\node[n,right=of s] (r) {RGB renderer\\10 Hz};
+\node[n,right=of r] (v) {Video-only CNN\\five distances};
+\node[n,below=of r] (g) {GT geometry/contact\\10 Hz CSV};
+\draw[->,thick] (s)--(r);\draw[->,thick] (r)--(v);
+\draw[->,thick] (s.south)|-(g.west);\draw[->,dashed] (g)--(v.south);
+\end{tikzpicture}
+\caption{The dashed arrow indicates train-time supervision, not an inference-time input.}
+\end{figure}
+V1: 600-second video, 600 1 Hz distance labels; a scalar distance CNN. V2.6: 3,600 simulated seconds, 10 FPS, expected 36,000 aligned global labels and 180,000 individual-robot records. In V2.6 the network predicts $\hat{\mathbf d}_t=f_\theta(I_t)\in\mathbb R_{\ge0}^5$; $\hat d_{\min}=\min_i\hat d_i$. The camera/scene were not fully randomized, so more frames do not mean proportionally more independent information.
+\begin{table}[ht]\centering\small
+\begin{tabularx}{\linewidth}{lrrX}\toprule
+Setup&Frames&GT rows&Important distinction\\\midrule
+V1&30,000&600&Only 1 Hz supervision\\
+V2.6&36,000&36,000&Five per-duck rows per frame\\
+V2.7&same&same&Same video; four evaluated conditions\\\bottomrule
+\end{tabularx}
+\end{table}
+\section{Hypotheses and controls}
+\begin{longtable}{p{.10\linewidth}p{.47\linewidth}p{.35\linewidth}}
+\toprule ID&Falsifiable hypothesis&Controlled evaluation\\\midrule\endhead
+H1&RGB contains exploitable near-distance cues.&Compare to median and geometry-only baselines.\\
+H2&Per-duck 10 Hz targets improve generalization.&Subsample identical 60-minute dataset to 1 Hz.\\
+H3&Some errors are due to monocular geometry ambiguity.&Hold out camera views and evaluate visual occlusions.\\
+H4&Conservative Hampel corrections improve labels.&E1 vs E2 on original validation ground truth.\\
+H5&AdamW, dropout, early stopping reduce overfit.&E0 vs E1 with same split and initialization policy.\\
+H6&Causal Kalman improves temporal predictions.&E2 vs E3, tune filter on validation only.\\
+H7&Contact-aware supervision reduces zero-distance bias.&Report contact F1 and errors within 5 cm.\\
+H8&Auxiliary position/segmentation and temporal features help.&Compare V3 to identical RGB-only baseline on unseen runs.\\
+H9&Calibrated real-camera tracking can transfer.&Evaluate against independent real-world labels.\\\bottomrule
+\end{longtable}
+\section{Training, regularization and validation}
+Use a robust regression loss with label-validity masks:
+\[
+\mathcal L_d=\frac{\sum_{i,t}m_{i,t}\rho_\delta(\hat d_{i,t}-d_{i,t})}{\sum_{i,t}m_{i,t}},
+\quad \rho_\delta(e)=\begin{cases}\frac12e^2,&|e|\le\delta,\\\delta(|e|-\frac12\delta),&\text{otherwise.}\end{cases}
+\]
+Additional heads for contact, projected ball center, 3D state and temporal consistency are \emph{proposals}, not implemented V2.7 claims.
+\textbf{E0}: baseline CNN/raw targets. \textbf{E1}: same task, regularized CNN/raw targets using AdamW weight decay around $10^{-3}$, moderate dropout, photometric augmentation, gradient clipping, validation early stopping and scheduling. \textbf{E2}: E1 with conservatively audited \emph{training-only} targets. \textbf{E3}: E2 predictions after a causal Kalman filter without retraining.
+Keep the original 70/15/15 chronological split for this exploratory dataset; never use the test block to select epochs, thresholds or Kalman parameters. For stronger claims, use independent scenes and camera seeds. Record MAE in centimetres, NMAE with an explicit normalization denominator, contact precision/recall/F1 and latency.
+\section{Outlier auditing and physical filtering}
+A rolling Hampel detector compares each per-robot gap to the local median and median absolute deviation; flag anomalous points but preserve verified contact transitions and physically plausible spikes. Modify only audited training targets and keep a correction log. Smoothing the balloon XYZ cannot automatically yield corrected duck-surface distances, because the robot geometry moves too.
+For a 3D ball tracker use state $x_t=[p_t^\top,v_t^\top]^\top$, constant-velocity transition and position observations:
+\[
+x_{t+1}=Fx_t+w_t,\quad
+F=\begin{bmatrix}I_3&\Delta t I_3\\0&I_3\end{bmatrix},
+\quad z_t=[I_3\ 0]x_t+\nu_t.
+\]
+An impact-aware process covariance must tolerate velocity jumps. Filtering CNN distance predictions can reduce noise but \emph{cannot identify systematic bias from those predictions alone}. Use causal filtering for real-time claims, not an offline future-looking smoother.
+\section{Executable-style pseudocode}
+\begin{lstlisting}
+# MuJoCo acquisition, after installing V2.6 patched runner
+init_five_robots_and_ball()
+for physics_step in simulation(duration=3600, physics_hz=200):
+    apply_locomotion_at_50_hz()
+    step_mujoco_warp()
+    if reached_next_10_hz_sample():
+        frame = render_rgb()
+        row = record_ball_xyz_velocity_and_camera()
+        for duck in five_ducks:
+            row_i = estimate_collision_surface_gap(duck)
+            write_per_duck_row(frame_id, time_s, row_i)
+        record_solver_contacts_when_available()
+        write_frame_and_global_row(frame_id, time_s, frame, row)
+close_mp4_and_csv_writers()
+assert count_frames == count_global_rows
+assert count_duck_rows == 5*count_frames
+\end{lstlisting}
+\begin{lstlisting}
+# Experiment V2.7: one fresh notebook kernel
+frames, labels = read_and_validate_aligned_video_csv()
+train,val,test = chronological_split(frames,70,15,15)
+cleaned_train = hampel_audit_only(train.labels)
+for condition in [E0_baseline,E1_regularized,E2_clean]:
+    initialize_fresh_model_and_seed()
+    for epoch in range(max_epochs):
+        fit(condition.train_targets)
+        checkpoint_on_original_validation_labels()
+select_causal_kalman_on_validation(E2_predictions)
+evaluate_E0_E1_E2_E3_on_untouched_test()
+export_metrics_plots_predictions_and_video()
+\end{lstlisting}
+\section{Findings from preliminary runs}
+Pilot data validation returned \texttt{PASS} for 100 RGB frames, 100 global rows and 500 per-robot rows in ten seconds at 10 FPS, demonstrating file alignment rather than exact geometric truth. User-supplied validation plots for V1 suggest best NMAE around 115\%; V2.6 best around 75\%, deteriorating later to around 159\%. In V2.7 the baseline E0 visually achieved about 3.2 cm best validation MAE, while the tested regularized E1/E2 settings started near 3.6 cm and then worsened. E2 and E3 curves largely overlapped; ball XYZ Kalman curves tracked clean simulation positions closely. These are approximate readings from plots, not verified archival statistics. The 10\% NMAE challenge remains unmet.
+\section{Sim-to-real teaching ladder}
+\begin{enumerate}[leftmargin=*]
+\item Reproduce RGB and CSV synchronization with the short pilot.
+\item Audit collisions versus approximate geometry and labels.
+\item Implement a simple HSV/contour ball tracker with uncertainty.
+\item Add a causal Kalman filter and explicit impact-event handling.
+\item Fit the five-distance CNN, compare E0--E3 and examine failure cases.
+\item Add calibrated camera scale and separate position/velocity supervision.
+\item Generate independent seeds, lighting, viewpoints and body configurations.
+\item Evaluate on real-camera video with independent 3D reference and operator safety.
+\end{enumerate}
+The visual connector from ball to duck is not itself a 3D surface distance. A useful deployment must also test missed detections, latency, calibration drift, robot interference and explicit intervention limits.
+\section{Replicability and invitation}
+Clone \Repo; inspect this new experiment directory under \texttt{experiments/}. The independent \texttt{microduck\_rl} runtime, patched V2.6 acquisition adapter, VelStand weights, source 60-minute video and CSVs must be provided separately where redistribution permits. Run the 10-second pilot and verify 100/100/500 rows; only then run full 3600 seconds and train V2.7 from a fresh Jupyter kernel with local MP4 and CSVs. Record hashes, upstream commit, CUDA/PyTorch/MuJoCo versions, seeds, metric formula, selected checkpoints, geometry approximation quality and split indices.
+\begin{center}
+\color{teal}\Large\bfseries Clone the robots. Track the balloon. Challenge the physics.
+\end{center}
+\Repo
+\end{document}
